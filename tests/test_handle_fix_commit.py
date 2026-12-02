@@ -42,6 +42,7 @@ class HandleFixCommitTests(unittest.TestCase):
         }
 
     def test_missing_approval_produces_patch_without_network(self) -> None:
+        """Generate a local patch instead of contacting GitHub without approval."""
         self.settings["PR_SHA"] = ""
         with patch("handle_fix_commit.push_snapshot") as network:
             outputs = handle(self.source, self.settings)
@@ -50,6 +51,7 @@ class HandleFixCommitTests(unittest.TestCase):
         self.assertIn(b"+after", (self.source / "fix.patch").read_bytes())
 
     def test_source_hooks_filters_config_index_and_head_are_not_used_for_push(self) -> None:
+        """Isolate push preparation from source-controlled Git execution and state."""
         sentinel = self.source / "executed"
         attack = f"touch '{sentinel}'"
         git(self.source, ["config", "filter.evil.clean", attack], self.env)
@@ -77,6 +79,7 @@ class HandleFixCommitTests(unittest.TestCase):
         )
 
     def test_wrong_checkout_sha_and_malformed_inputs_fail_closed(self) -> None:
+        """Reject mismatched or malformed authorization inputs before network access."""
         for key, value in [
             ("PR_SHA", "a" * 40),
             ("PR_REPO", "Example/target\nspoof=true"),
@@ -89,6 +92,7 @@ class HandleFixCommitTests(unittest.TestCase):
                 network.assert_not_called()
 
     def test_existing_patch_symlink_cannot_clobber_another_file(self) -> None:
+        """Refuse an existing patch symlink without overwriting its destination."""
         victim = self.source / "victim"
         victim.write_text("unchanged\n", encoding="utf-8")
         (self.source / "fix.patch").symlink_to(victim)
@@ -97,6 +101,7 @@ class HandleFixCommitTests(unittest.TestCase):
         self.assertEqual(victim.read_text(), "unchanged\n")
 
     def test_nested_working_directory_preserves_files_outside_staging_scope(self) -> None:
+        """Preserve unrelated tracked files when staging from a nested directory."""
         with tempfile.TemporaryDirectory(prefix="nested-fix-test-") as temporary:
             root = Path(temporary)
             env = clean_environment(root)
@@ -131,6 +136,7 @@ class HandleFixCommitTests(unittest.TestCase):
             self.assertEqual(outputs["pushed"], "true")
 
     def test_sparse_checkout_fails_before_staging(self) -> None:
+        """Reject sparse checkouts before preparing or pushing a formatter commit."""
         git(self.source, ["config", "core.sparseCheckout", "true"], self.env)
         with patch("handle_fix_commit.push_snapshot") as network:
             with self.assertRaisesRegex(ValueError, "Sparse checkouts are not supported"):
@@ -138,6 +144,7 @@ class HandleFixCommitTests(unittest.TestCase):
         network.assert_not_called()
 
     def test_tracked_deletions_remain_supported_in_complete_checkout(self) -> None:
+        """Include tracked deletions in the locally generated patch."""
         self.file.unlink()
         outputs = handle(self.source, self.settings, patch_only=True)
         self.assertEqual(outputs["patch_name"], "fix.patch")
@@ -146,6 +153,7 @@ class HandleFixCommitTests(unittest.TestCase):
         self.assertIn("+++ /dev/null", patch_text)
 
     def test_moved_head_including_another_trusted_formatter_never_rebases(self) -> None:
+        """Reject moved destination heads rather than rebasing an approved snapshot."""
         for moved in ["a" * 40, "b" * 40]:
             with (
                 self.subTest(moved=moved),
@@ -168,6 +176,7 @@ class HandleFixCommitTests(unittest.TestCase):
                 self.assertEqual(mocked.call_count, 1)
 
     def test_retry_keeps_explicit_destination_and_immutable_lease(self) -> None:
+        """Retain the authorized destination and expected head through retries."""
         commit = "c" * 40
         ref = "refs/heads/feature/test"
         expected = f"{self.sha}\t{ref}\n".encode()
@@ -201,6 +210,7 @@ class HandleFixCommitTests(unittest.TestCase):
         self.assertEqual(mocked.call_count, 3)
 
     def test_acknowledged_push_succeeds_without_a_followup_lookup(self) -> None:
+        """Accept an acknowledged push without requiring another remote lookup."""
         ref = "refs/heads/feature/test"
         expected = f"{self.sha}\t{ref}\n".encode()
         with (
@@ -251,6 +261,7 @@ class HandleFixCommitTests(unittest.TestCase):
         self.assertEqual(lookup.call_count, 2)
 
     def test_inherited_secret_and_git_environment_is_not_forwarded(self) -> None:
+        """Exclude inherited credentials and Git overrides from the clean environment."""
         with patch.dict(os.environ, {"GH_TOKEN": "sentinel", "GIT_CONFIG_COUNT": "99"}):
             env = clean_environment(self.source)
         self.assertNotIn("GH_TOKEN", env)
