@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -26,13 +27,14 @@ def clean_environment(home: Path) -> dict[str, str]:
 
 
 def git_result(
-    cwd: Path, args: list[str], env: dict[str, str]
+    cwd: Path, args: list[str], env: dict[str, str], *, input: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """Run Git without printing subprocess output or secret-bearing arguments."""
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", *args],
         cwd=cwd,
         env=env,
+        input=input,
         capture_output=True,
         check=False,
     )
@@ -59,6 +61,8 @@ def push_snapshot(
     """Retry only against the approved SHA, never fetch or rebase onto a new head."""
     url = f"https://github.com/{repository}.git"
     ref = f"refs/heads/{branch}"
+    expected_head = f"{sha}\t{ref}\n".encode()
+    expected_commit = f"{commit}\t{ref}\n".encode()
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
     network_env = env | {
         "GIT_CONFIG_COUNT": "3",
@@ -70,10 +74,12 @@ def push_snapshot(
         "GIT_CONFIG_VALUE_2": "",
     }
     for _ in range(attempts):
-        result = git(cwd, ["ls-remote", "--refs", url, ref], network_env, check=False)
-        if result == f"{commit}\t{ref}\n".encode():
+        lookup = git_result(cwd, ["ls-remote", "--refs", url, ref], network_env)
+        if lookup.returncode:
+            continue
+        if lookup.stdout == expected_commit:
             return True  # An interrupted push may already have succeeded.
-        if result != f"{sha}\t{ref}\n".encode():
+        if lookup.stdout != expected_head:
             return False
         push = git_result(
             cwd,
@@ -89,11 +95,64 @@ def push_snapshot(
         )
         if push.returncode == 0:
             return True
-        if git(cwd, ["ls-remote", "--refs", url, ref], network_env, check=False) == (
-            f"{commit}\t{ref}\n".encode()
-        ):
+        lookup = git_result(cwd, ["ls-remote", "--refs", url, ref], network_env)
+        if lookup.returncode:
+            continue
+        if lookup.stdout == expected_commit:
             return True
+        if lookup.stdout != expected_head:
+            return False
     return False
+
+
+def reject_checkout_filters(
+    work_tree: Path, git_directory: Path, head: str, env: dict[str, str]
+) -> None:
+    """Reject active checkout filters before staging can normalize files."""
+    paths = git(git_directory, ["ls-tree", "-r", "-z", "--name-only", head], env).split(b"\0")
+    paths = [path for path in paths if path]
+    if not paths:
+        return
+    path_input = b"\0".join(paths) + b"\0"
+    for cached in (True, False):
+        args = ["check-attr", "-z"]
+        if cached:
+            args.append("--cached")
+        args.extend(["--stdin", "filter"])
+        result = git_result(work_tree, args, env, input=path_input)
+        if result.returncode:
+            raise ValueError("Unable to validate checkout filters")
+        fields = result.stdout.split(b"\0")
+        if fields and fields[-1] == b"":
+            fields.pop()
+        if len(fields) != len(paths) * 3:
+            raise ValueError("Unable to validate checkout filters")
+        for index in range(0, len(fields), 3):
+            if fields[index] != paths[index // 3]:
+                raise ValueError("Unable to validate checkout filters")
+            attribute, value = fields[index + 1 : index + 3]
+            if attribute != b"filter":
+                raise ValueError("Unable to validate checkout filters")
+            if value not in (b"unspecified", b"unset"):
+                raise ValueError("Filtered checkouts are not supported")
+
+
+def reject_source_info_attributes(*git_directories: Path) -> None:
+    """Reject nonempty or unverifiable source attributes hidden by isolated Git state."""
+    for git_directory in git_directories:
+        if not git_directory.is_absolute():
+            raise ValueError("Unable to validate source Git attributes")
+        attributes = git_directory / "info" / "attributes"
+        try:
+            metadata = attributes.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise ValueError("Unable to validate source Git attributes") from None
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("Unable to validate source Git attributes")
+        if metadata.st_size:
+            raise ValueError("Source Git info/attributes overrides are not supported")
 
 
 def handle(source: Path, settings: dict[str, str], *, patch_only: bool = False) -> dict[str, str]:
@@ -129,8 +188,13 @@ def handle(source: Path, settings: dict[str, str], *, patch_only: bool = False) 
         if sparse.strip() == b"true":
             raise ValueError("Sparse checkouts are not supported")
         work_tree = Path(os.fsdecode(git(source, ["rev-parse", "--show-toplevel"], env)).strip())
+        source_git_directory = Path(
+            os.fsdecode(git(source, ["rev-parse", "--absolute-git-dir"], env)).strip()
+        )
         common = git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], env)
-        objects = Path(os.fsdecode(common).strip()) / "objects"
+        common_directory = Path(os.fsdecode(common).strip())
+        reject_source_info_attributes(source_git_directory, common_directory)
+        objects = common_directory / "objects"
         if any(c in str(objects) for c in "\r\n"):
             raise ValueError("Invalid Git object directory")
         git(isolated, ["init", "--quiet", "--template="], env)
@@ -138,12 +202,13 @@ def handle(source: Path, settings: dict[str, str], *, patch_only: bool = False) 
         (isolated / ".git/objects/info/alternates").write_text(f"{objects}\n", encoding="utf-8")
         env = env | {"GIT_WORK_TREE": str(work_tree), "GIT_DIR": str(isolated / ".git")}
         git(isolated, ["read-tree", head], env)
+        reject_checkout_filters(work_tree, isolated, head, env)
         git(source, ["add", "-u", "--", "."], env)
         patch = git(
             isolated, ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", head], env
         )
         if not patch:
-            return {"pushed": "false"}
+            return {"changes": "false", "pushed": "false"}
         tree = git(isolated, ["write-tree"], env).decode().strip()
         commit = git(isolated, ["commit-tree", tree, "-p", head, "-m", f"Apply {tool} fixes"], env)
         commit_sha = commit.decode().strip()
@@ -156,12 +221,17 @@ def handle(source: Path, settings: dict[str, str], *, patch_only: bool = False) 
                 isolated, env, repository, branch, approved, commit_sha, token, int(attempts_text)
             )
         ):
-            return {"pushed": "true", "commit_sha": commit_sha, "commit_sha_short": commit_sha[:7]}
+            return {
+                "changes": "true",
+                "pushed": "true",
+                "commit_sha": commit_sha,
+                "commit_sha_short": commit_sha[:7],
+            }
         # Exclusive creation prevents overwriting target files or following a pre-existing symlink.
         descriptor = os.open(source / "fix.patch", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "wb") as patch_file:
             patch_file.write(patch)
-        return {"pushed": "false", "patch_name": "fix.patch"}
+        return {"changes": "true", "pushed": "false", "patch_name": "fix.patch"}
 
 
 def main() -> None:

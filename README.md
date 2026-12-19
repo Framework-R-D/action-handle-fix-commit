@@ -37,9 +37,23 @@
 
 The caller must authorize the exact repository and full SHA before running target code, check out that SHA with `persist-credentials: false`, and pass it as `pr-info-sha`. Resolving the current PR head is metadata lookup, not reviewer approval. Missing approval permits patch generation only; a checkout at a different SHA fails closed. Fork writes additionally require matching PR repository, branch, SHA, and `maintainer_can_modify` metadata.
 
-Git credentials are used only in network subprocesses operating on temporary, action-controlled Git configuration. The action does not install credential helpers, change the source index or HEAD, or use source hooks, filters, remote URLs, or push URLs. Use a fresh trusted runner/job for credential-bearing work; this action cannot undo credential exposure or background processes started by an earlier untrusted step. Python 3.12 or newer and Git supporting explicit `--force-with-lease=<ref>:<sha>` are required.
+Git credentials are used only in network subprocesses operating on temporary, action-controlled Git configuration.
+The action does not install credential helpers, change the source index or HEAD, or use source hooks, filters, remote URLs, or push URLs.
+Repositories with an active checkout filter are rejected before staging.
+Nonempty or unverifiable source Git `info/attributes` files are rejected in both worktree-specific and common Git directories.
+This conservative check does not parse attribute rules or establish that the checkout is trustworthy.
+Use a fresh trusted runner/job for credential-bearing work; this action cannot undo credential exposure or background processes started by an earlier untrusted step.
+Python 3.12 or newer and Git supporting explicit `--force-with-lease=<ref>:<sha>` are required.
 
-Only tracked working-tree changes are committed. The new commit has the approved SHA as its sole parent, and the explicit lease allows updating only that unchanged branch snapshot. No fetch/rebase reconciliation occurs: a moved branch, including a concurrent trusted formatter's commit, produces `fix.patch` instead. Transient retries keep the same approved SHA. Serialize trusted fix commits or collect patches into a separately authorized integration step rather than rebasing parallel jobs. Existing `fix.patch` files or symlinks are rejected rather than overwritten. Output names remain unchanged, but consumers must not assume the local checkout HEAD was advanced after a push.
+Only tracked working-tree changes are committed.
+The new commit has the approved SHA as its sole parent, and the explicit lease allows updating only that unchanged branch snapshot.
+No fetch/rebase reconciliation occurs: a moved branch, including a concurrent trusted formatter's commit, produces `fix.patch` instead.
+Transient transport errors from remote-ref lookups are retried within the configured attempt budget.
+A successful lookup that confirms a missing or moved ref fails closed.
+Retries keep the same approved SHA and lease.
+Serialize trusted fix commits or collect patches into a separately authorized integration step rather than rebasing parallel jobs.
+Existing `fix.patch` files or symlinks are rejected rather than overwritten.
+Output names remain unchanged, but consumers must not assume the local checkout HEAD was advanced after a push.
 
 Patch artifacts remain untrusted data for later consumers. Verify producer/run/source provenance and validate patch paths before applying them in a privileged context; this action does not authorize subsequent application.
 
