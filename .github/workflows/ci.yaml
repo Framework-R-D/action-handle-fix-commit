@@ -181,3 +181,23 @@ jobs:
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           checkout_path: ${{ needs.setup.outputs.checkout_path }}
+
+  ci-gate:
+    needs:
+      [setup, actionlint, yaml-check, guardrail-test, markdown-check, codeql]
+    if: always()
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required job results
+        env:
+          JOBS: ${{ toJSON(needs) }}
+          RUN_YAML: ${{ github.event_name != 'pull_request' || needs.setup.outputs.has_changes_yaml == 'true' }}
+          RUN_MD: ${{ github.event_name != 'pull_request' || needs.setup.outputs.has_changes_md == 'true' }}
+        run: |
+          jq -e --arg yaml "$RUN_YAML" --arg md "$RUN_MD" '
+            def ok($run): . == "success" or ($run == "false" and . == "skipped");
+            .setup.result == "success" and .["guardrail-test"].result == "success" and
+            all(.actionlint.result, .["yaml-check"].result, .codeql.result; ok($yaml)) and
+            (.["markdown-check"].result | ok($md))
+          ' <<< "$JOBS"
