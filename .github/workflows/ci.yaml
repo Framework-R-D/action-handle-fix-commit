@@ -129,7 +129,7 @@ jobs:
         working-directory: ${{ needs.setup.outputs.checkout_path }}
         run: >-
           uv run --project "$GITHUB_WORKSPACE/workflow-tools/.github/format-tools"
-          --locked --no-build pytest tests/ -v
+          --locked --no-build python -m pytest tests/ -v
 
   markdown-check:
     needs: setup
